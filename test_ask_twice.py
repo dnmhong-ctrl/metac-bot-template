@@ -89,7 +89,17 @@ def test_tidy_hit():
     assert t.startswith("- Hi (u): A x link z") and "\n" not in t and len(t) < 620
 def test_clip(): assert b.read_binary('{"probability_percent": 0}') == 0.02 and b.read_binary('{"probability_percent": "99.9%"}') == 0.98
 def test_bad_percentiles():
-    with pytest.raises(ValueError): b.read_percentiles(json.dumps(pct([10, 20, 20, 40, 50, 60])))
+    for bad in ([10, 20, 15, 40, 50, 60], [5] * 6):
+        with pytest.raises(ValueError): b.read_percentiles(json.dumps(pct(bad)))
+def test_ties_from_the_real_run():
+    real = [1801180800.0, 1803859200.0, 1807747200.0, 1811462400.0, 1811548800.0, 1811548800.0]
+    for vals in (real, [1801267200.0, 1803772800.0, 1807747200.0, 1811462400.0, 1811462400.0, 1811462400.0], [1, 1, 2, 3, 4, 5]):
+        out = b.spread_ties(vals)
+        assert all(y > x for x, y in zip(out, out[1:])) and max(abs(x - y) for x, y in zip(out, vals)) <= max(vals) - min(vals)
+    lo = datetime(2027, 1, 1, tzinfo=timezone.utc)
+    q = DateQuestion(question_text="When?", lower_bound=lo, upper_bound=datetime(2027, 5, 28, tzinfo=timezone.utc), open_lower_bound=False, open_upper_bound=True, **base)
+    d = ["2027-01-29", "2027-03-01", "2027-04-15", "2027-05-28", "2027-05-29", "2027-05-29"]
+    assert len(go(server([pct(d)]), q).prediction.get_cdf()) == 201
 
 def test_named_source_is_read_first_and_comment_stays_short():
     READ.clear(); log = []

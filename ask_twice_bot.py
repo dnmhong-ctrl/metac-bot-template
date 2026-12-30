@@ -244,10 +244,22 @@ def read_percentiles(text: str, dates: bool = False) -> list[Percentile]:
     pts = sorted((as_number(k) / 100, value(v)) for k, v in raw.items())
     if [round(p, 2) for p, _ in pts] != [0.1, 0.2, 0.4, 0.6, 0.8, 0.9]:
         raise ValueError(f"Wrong percentiles: {list(raw)}")
-    vals = [v for _, v in pts]
-    if any(b <= a for a, b in zip(vals, vals[1:])):
+    vals = spread_ties([v for _, v in pts])
+    return [Percentile(percentile=p, value=v) for (p, _), v in zip(pts, vals)]
+
+
+def spread_ties(vals: list[float]) -> list[float]:
+    """Equal neighbours (two percentiles on one day) are fine: move them apart a little."""
+    if any(b < a for a, b in zip(vals, vals[1:])) or vals[0] == vals[-1]:
         raise ValueError(f"Percentile values must increase: {vals}")
-    return [Percentile(percentile=p, value=v) for p, v in pts]
+    middle = next(i for i, (a, b) in enumerate(zip(vals, vals[1:])) if a < b)
+    step = min(b - a for a, b in zip(vals, vals[1:]) if b > a) / 20
+    out = list(vals)
+    for i in range(middle + 1, len(out)):  # ties above the first gap move up
+        out[i] = max(out[i], out[i - 1] + step)
+    for i in range(middle - 1, -1, -1):  # ties below it move down
+        out[i] = min(out[i], out[i + 1] - step)
+    return out
 
 
 def widen(points: list[Percentile], question, by: float = 0.1) -> list[Percentile]:
