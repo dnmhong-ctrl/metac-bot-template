@@ -1,0 +1,32 @@
+name: 2 - Ask Twice tournament
+
+on:
+  workflow_dispatch:
+  # Turn on after the test run passes and the participation form is sent:
+  # schedule:
+  #   - cron: "11,31,51 * * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ask-twice
+  cancel-in-progress: false
+
+jobs:
+  forecast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: astral-sh/setup-uv@v10.3.0
+        with:
+          version: "0.13.1"
+      - run: uv sync --locked
+      - run: uv run python ask_twice_bot.py --mode tournament
+        env:
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
