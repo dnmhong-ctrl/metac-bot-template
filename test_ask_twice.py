@@ -4,7 +4,7 @@ from datetime import datetime, timezone, timedelta
 import httpx, pytest
 os.environ.setdefault("METACULUS_TOKEN", "test-token-not-real")
 from forecasting_tools import BinaryQuestion, MultipleChoiceQuestion, NumericQuestion, DateQuestion
-import ask_twice_bot as b
+import ask_twice_bot as b, web_reader as w
 
 def server(answers, quota_out=(), log=None, garbage_first=False):
     state = {"n": 0, "garbage": garbage_first}
@@ -31,7 +31,9 @@ class Search:
         self.asked.append(q)
         if self.fail: raise OSError("down")
         return [{"title": "# T", "url": "https://x.test", "description": f"# Head\n![a](b) [Result](c) for {q}"}]
-def go(g, q, s=None): return asyncio.run(b.build_bot(g, False, False, s or Search()).forecast_question(q))
+READ = []
+async def reader(url, question): READ.append(url); return "The official count is 42."
+def go(g, q, s=None): return asyncio.run(b.build_bot(g, False, False, s or Search(), reader).forecast_question(q))
 
 def test_binary_median_lenses_and_models():
     log = []; s = Search(); r = go(server([{"probability_percent": p} for p in (10, 30, 80)], log=log), BinaryQuestion(question_text="Will X?", **base), s)
@@ -88,3 +90,36 @@ def test_tidy_hit():
 def test_clip(): assert b.read_binary('{"probability_percent": 0}') == 0.02 and b.read_binary('{"probability_percent": "99.9%"}') == 0.98
 def test_bad_percentiles():
     with pytest.raises(ValueError): b.read_percentiles(json.dumps(pct([10, 20, 20, 40, 50, 60])))
+
+def test_named_source_is_read_first_and_comment_stays_short():
+    READ.clear(); log = []
+    q = BinaryQuestion(question_text="Will X?", **(base | {"resolution_criteria": "Per [BLS](https://bls.gov/x) and https://www.metaculus.com/q/1."}))
+    r = go(server([{"probability_percent": 30}], log=log), q)
+    assert READ[0] == "https://bls.gov/x" and "https://x.test" in READ and len(READ) == 2
+    assert "Source named in the question: https://bls.gov/x" in log[-1][2] and "count is 42" in log[-1][2]
+    assert "https://bls.gov/x" in r.explanation and "count is 42" not in r.explanation
+
+def test_rest_seconds():
+    R = httpx.Response
+    assert b.rest_seconds(R(429, text='{"retryDelay": "31s"}')) == 33 and b.rest_seconds(R(429, text="x PerDay y")) == 21600
+    assert b.rest_seconds(R(404)) == 3600 and b.rest_seconds(R(429)) == 65
+
+def test_one_good_forecast_is_enough():
+    r = go(server([{"probability_percent": 40}] + [{"no": 1}] * 9), BinaryQuestion(question_text="Will X?", **base))
+    assert r.prediction == pytest.approx(0.4)
+
+def test_widen():
+    q = NumericQuestion(question_text="n", lower_bound=0, upper_bound=100, open_lower_bound=False, open_upper_bound=True, **base)
+    pts = b.read_percentiles(json.dumps(pct([10, 20, 30, 40, 50, 60])))
+    assert [round(p.value, 1) for p in b.widen(pts, q)] == [7.5, 18.5, 29.5, 40.5, 51.5, 62.5]
+    near = b.read_percentiles(json.dumps(pct([1, 2, 50, 60, 70, 80])))
+    v = [p.value for p in b.widen(near, q)]; assert min(v) > 0 and v == sorted(v)
+
+def test_reader():
+    html = "<nav>menu 1</nav><script>x=1</script><h1>Jobs report</h1><p>The unemployment rate was 4.3 percent in November.</p><table><tr><td>Nov</td><td>4.3</td></tr></table>"
+    t = httpx.MockTransport(lambda r: httpx.Response(200, html=html))
+    out = asyncio.run(w.read_page("https://bls.gov/x", "What will the unemployment rate be?", t))
+    assert "4.3 percent" in out and "Nov ; 4.3" in out and "menu" not in out and "x=1" not in out
+    assert asyncio.run(w.read_page("https://a.b/x", "q", httpx.MockTransport(lambda r: httpx.Response(403)))) == ""
+    assert not w.readable("http://127.0.0.1/a") and not w.readable("http://localhost/") and not w.readable("file:///etc/passwd")
+    assert len(w.best_parts([f"line {i} " + "word " * 50 for i in range(100)], "word")) < 2600

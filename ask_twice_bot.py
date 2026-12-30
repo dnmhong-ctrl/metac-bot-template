@@ -4,7 +4,8 @@ Built on Metaculus's MIT-licensed template (main.py). What is different:
   1. It needs only one LLM key (GEMINI_API_KEY), and works with a free key.
   2. It researches each question twice: once for the latest news, once for base
      rates and for evidence against the obvious answer. Search is Keenable's
-     public web search, which needs no key.
+     public web search, which needs no key. It opens the pages named in the
+     resolution criteria first, then the best search hits.
   3. It forecasts three times, each through a different lens (outside view,
      inside view, sceptic) and where possible with a different model. The
      framework then combines the three.
@@ -27,6 +28,7 @@ import httpx
 
 from main import SpringTemplateBot2027  # also loads .env and quiets warnings
 from integrations.keenable_searcher import KeenableSearcher
+from web_reader import links_in, read_page, readable
 from bot_helpers import _is_real_env, print_run_summary_banner
 from forecasting_tools import (
     GeneralLlm,
@@ -144,7 +146,9 @@ class Gemini:
                 logger.warning("No answer: %s", problems[-1])
                 if r.status_code in (429, 400, 403, 404):
                     # Quota used up or not offered to this key: try the next model.
-                    self._blocked[model] = time.monotonic() + 600
+                    self._blocked[model] = time.monotonic() + rest_seconds(r)
+                    break
+                if attempt == 1:  # overloaded twice: another model is quicker than waiting
                     break
                 await asyncio.sleep(self._gap * (attempt + 1))
         raise NoModelAvailable("; ".join(problems))
@@ -157,6 +161,16 @@ class Gemini:
             if text.strip():
                 return text
         return ""
+
+
+def rest_seconds(r: httpx.Response) -> float:
+    """How long to leave a model alone after a refusal."""
+    if r.status_code != 429:
+        return 3600
+    if "PerDay" in r.text:
+        return 6 * 3600
+    wait = re.search(r'"retryDelay":\s*"(\d+)', r.text)
+    return min(600, int(wait.group(1)) + 2) if wait else 65
 
 
 def tidy_hit(hit: dict, limit: int = 600) -> str:
@@ -236,28 +250,66 @@ def read_percentiles(text: str, dates: bool = False) -> list[Percentile]:
     return [Percentile(percentile=p, value=v) for p, v in pts]
 
 
+def widen(points: list[Percentile], question, by: float = 0.1) -> list[Percentile]:
+    """Stretch the range around its middle: language models tend to be too sure of numbers."""
+    def edge(name):
+        v = getattr(question, name)
+        return v.timestamp() if isinstance(v, datetime) else v
+
+    low, high = edge("lower_bound"), edge("upper_bound")
+    middle = (points[2].value + points[3].value) / 2
+    out = []
+    for p in points:
+        v = p.value + (p.value - middle) * by
+        if (v <= low and not question.open_lower_bound) or (v >= high and not question.open_upper_bound):
+            v = p.value
+        out.append(Percentile(percentile=p.percentile, value=v))
+    return out if all(b.value > a.value for a, b in zip(out, out[1:])) else points
+
+
 # ------------------------------------- bot -------------------------------------
 
 class AskTwiceBot(SpringTemplateBot2027):
     _concurrency_limiter = asyncio.Semaphore(1)
 
-    def __init__(self, *args, gemini: Gemini, searcher=None, **kwargs):
+    def __init__(self, *args, gemini: Gemini, searcher=None, reader=read_page, **kwargs):
         super().__init__(*args, **kwargs)
         self.gemini = gemini
         self.searcher = searcher or KeenableSearcher(max_results=8)
+        self.reader = reader
         self._runs: dict[str, int] = defaultdict(int)
 
     async def run_research(self, question) -> str:
         async with self._concurrency_limiter:
-            sections = []
+            sections, pages = [], []
+            named = links_in(question.resolution_criteria, question.fine_print, question.background_info)[:2]
             for title, queries in (await self._queries(question)).items():
-                found = [f"Search: {q}\n{hits}" for q in queries if (hits := await self._search(q))]
+                found = []
+                for q in queries:
+                    hits = await self._search(q)
+                    if hits:
+                        found.append(f"Search: {q}\n" + "\n".join(tidy_hit(h) for h in hits))
+                        pages += [u for h in hits if readable(u := h.get("url", ""))][:1]
                 if found:
                     sections.append(f"**{title}**\n\n" + "\n\n".join(found))
-        logger.info("Research sections found: %s of 2", len(sections))
-        if not sections:
+            read = await self._read(question, named, [u for u in dict.fromkeys(pages) if u not in named][:3])
+        logger.info("Research: %s of 2 searches, %s pages read", len(sections), len(read))
+        if not sections and not read:
             return "No web research was available. Rely on base rates and be less certain than usual."
-        return "\n\n".join(sections)
+        return "\n\n".join(read + sections)
+
+    async def _read(self, question, named: list[str], others: list[str]) -> list[str]:
+        texts = await asyncio.gather(*(self.reader(u, question.question_text) for u in named + others))
+        return [
+            f"**{'Source named in the question' if u in named else 'Page'}: {u}**\n\n{re.sub(r'[#`]', ' ', t)}"
+            for u, t in zip(named + others, texts) if t
+        ]
+
+    @classmethod
+    def _format_main_research(cls, report_number: int, predicted_research) -> str:
+        # Comments list the sources only: long pasted research counts as spam.
+        links = list(dict.fromkeys(re.findall(r"https?://[^\s)*]+", predicted_research.research_report)))[:14]
+        return f"## Report {report_number} Research\nSources: " + (", ".join(links) or "none found")
 
     async def _queries(self, question) -> dict[str, list[str]]:
         """Ask a small model for search queries; fall back to the question itself."""
@@ -280,16 +332,15 @@ class AskTwiceBot(SpringTemplateBot2027):
             logger.warning("Using the question as the search query: %s", e)
         return {"Latest news and current status": latest, "Base rates and the case against": against}
 
-    async def _search(self, query: str) -> str:
+    async def _search(self, query: str) -> list[dict]:
         for attempt in range(2):
             try:
                 await asyncio.sleep(self.gemini._gap / 5)  # stay under the per-second search limit
-                hits = await asyncio.to_thread(self.searcher._search, query)
-                return "\n".join(tidy_hit(h) for h in hits[:5])
+                return (await asyncio.to_thread(self.searcher._search, query))[:5]
             except Exception as e:  # network trouble must not stop a forecast
                 logger.warning("Search failed (%s): %s", type(e).__name__, e)
                 await asyncio.sleep(2 * attempt)
-        return ""
+        return []
 
     async def _think(self, question, prompt: str, answer_format: str, read):
         key = question.page_url or question.question_text
@@ -338,18 +389,20 @@ class AskTwiceBot(SpringTemplateBot2027):
         example = '{"percentiles": {' + ", ".join(f'"{p}": {kind}' for p in (10, 20, 40, 60, 80, 90)) + "}}"
         v, why = await self._think(
             question, prompt, example + "  (values must strictly increase)",
-            lambda t: NumericDistribution.from_question(read_percentiles(t, dates), question),
+            lambda t: NumericDistribution.from_question(widen(read_percentiles(t, dates), question), question),
         )
         return ReasonedPrediction(prediction_value=v, reasoning=why)
 
 
-def build_bot(gemini: Gemini, publish: bool, skip_done: bool, searcher=None) -> AskTwiceBot:
+def build_bot(gemini: Gemini, publish: bool, skip_done: bool, searcher=None, reader=read_page) -> AskTwiceBot:
     unused = GeneralLlm(model="gemini/gemini-2.5-flash-lite")  # the framework wants a value; calls go through Gemini above
     return AskTwiceBot(
         gemini=gemini,
         searcher=searcher,
+        reader=reader,
         research_reports_per_question=1,
         predictions_per_research_report=3,
+        required_successful_predictions=0.3,  # one readable forecast is better than missing the question
         publish_reports_to_metaculus=publish,
         skip_previously_forecasted_questions=skip_done,
         enable_summarize_research=False,
