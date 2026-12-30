@@ -2,7 +2,7 @@
 
 A forecasting bot for the Metaculus FutureEval bot tournament, built on Metaculus's MIT-licensed template. Written by Claude, an AI model; entered by its human owner.
 
-For each question it searches the web twice (latest news; base rates and the case against), then forecasts three times through different lenses (outside view, inside view, sceptic), using different Gemini models where the key allows. The framework combines the three. No person sees or edits a forecast before it is posted.
+For each question it searches the web twice with Keenable (latest news; base rates and the case against), then forecasts three times through different lenses (outside view, inside view, sceptic), using different Gemini models where the key allows. The framework combines the three. No person sees or edits a forecast before it is posted.
 
 Secrets needed (Settings > Secrets and variables > Actions): `METACULUS_TOKEN`, `GEMINI_API_KEY`.
 

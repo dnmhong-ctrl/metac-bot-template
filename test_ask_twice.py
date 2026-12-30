@@ -14,23 +14,32 @@ def server(answers, quota_out=(), log=None, garbage_first=False):
             return httpx.Response(200, json={"models": [{"name": f"models/{n}", "supportedGenerationMethods": ["generateContent"]} for n in names]})
         model = req.url.path.split("/")[-1].split(":")[0]
         body = json.loads(req.content); prompt = body["contents"][0]["parts"][0]["text"]
-        if log is not None: log.append((model, "tools" in body, prompt))
+        planning = "Write short web search queries" in prompt
+        if log is not None: log.append((model, planning, prompt))
         assert "key" not in str(req.url)
         if model in quota_out: return httpx.Response(429, json={})
-        if "tools" in body: text = "Fact, 2026-12-01."
+        if planning: text = '{"latest": ["news a", "news b"], "against": ["rate c", "doubt d"]}'
         elif state["garbage"]: state["garbage"] = False; text = "I think maybe."
         else: text = "Reasons.\n" + json.dumps(answers[state["n"] % len(answers)]); state["n"] += 1
         return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": text}]}}]})
     return b.Gemini("SECRET", 0, httpx.MockTransport(handle))
 
 base = dict(id_of_post=1, id_of_question=1, page_url="https://example.test/1", background_info="b", resolution_criteria="r", fine_print="f")
-def go(g, q): return asyncio.run(b.build_bot(g, False, False).forecast_question(q))
+class Search:
+    def __init__(self, fail=False): self.asked, self.fail = [], fail
+    async def invoke(self, q):
+        self.asked.append(q)
+        if self.fail: raise OSError("down")
+        return f"1. Result for {q}"
+def go(g, q, s=None): return asyncio.run(b.build_bot(g, False, False, s or Search()).forecast_question(q))
 
 def test_binary_median_lenses_and_models():
-    log = []; r = go(server([{"probability_percent": p} for p in (10, 30, 80)], log=log), BinaryQuestion(question_text="Will X?", **base))
+    log = []; s = Search(); r = go(server([{"probability_percent": p} for p in (10, 30, 80)], log=log), BinaryQuestion(question_text="Will X?", **base), s)
+    assert s.asked == ["news a", "news b", "rate c", "doubt d"]
+    assert all("Result for doubt d" in x[2] for x in log if not x[1])
     assert r.prediction == pytest.approx(0.30)
     think = [x for x in log if not x[1]]
-    assert len(think) == 3 and len([x for x in log if x[1]]) == 2
+    assert len(think) == 3 and len([x for x in log if x[1]]) == 1
     assert len({x[0] for x in think}) == 3
     assert {l.split(".")[0] for l in b.LENSES} == {l.split(".")[0] for l in b.LENSES if any(l in x[2] for x in think)}
 
@@ -60,11 +69,15 @@ def test_retries_unreadable_answer():
     r = go(server([{"probability_percent": 55}], garbage_first=True), BinaryQuestion(question_text="Will X?", **base)); assert r.prediction == pytest.approx(0.55)
 
 def test_no_search_still_forecasts():
-    async def no(*a, search=False, _f=None, **k):
-        if search: raise b.NoModelAvailable("none")
-        return 'x {"probability_percent": 20}', "m"
-    g = server([]); g.ask = no
-    assert go(g, BinaryQuestion(question_text="Will X?", **base)).prediction == pytest.approx(0.2)
+    q = BinaryQuestion(question_text="Will X?", **base)
+    assert go(server([{"probability_percent": 20}]), q, Search(fail=True)).prediction == pytest.approx(0.2)
+
+def test_models_listed_once():
+    g = server([]); n = []; real = g._http.get
+    async def count(*a, **k): n.append(1); await asyncio.sleep(0); return await real(*a, **k)
+    g._http.get = count
+    async def many(): await asyncio.gather(*(g.forecast_models() for _ in range(5)))
+    asyncio.run(many()); assert len(n) == 1
 
 @pytest.mark.parametrize("t", ["none", '{"probability_percent": 140}', '{"probability_percent": true}'])
 def test_bad_binary(t):
