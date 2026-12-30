@@ -44,10 +44,9 @@ API = "https://generativelanguage.googleapis.com/v1beta"
 # Best first. Models the key cannot use are skipped automatically.
 FORECAST_PREFERENCE = [
     r"^gemini-4.*hydrogen", r"^gemini-3\.8-flash", r"^gemini-3\.6-flash",
-    r"^gemini-3\.5-flash(?!-lite)", r"^gemini-3-flash", r"^gemini-2\.5-pro",
-    r"^gemini-2\.5-flash(?!-lite)", r"^gemini-3\.5-flash-lite",
-    r"^gemini-3\.1-flash-lite", r"^gemini-2\.5-flash-lite",
-]
+    r"^gemini-3\.5-flash(?!-lite)", r"^gemini-3-flash",
+    r"^gemini-3\.5-flash-lite", r"^gemini-3\.1-flash-lite",
+]  # the 2.5 models are listed for new keys but answer 404
 NOT_TEXT = re.compile(r"tts|live|image|audio|embedding|transcribe|robotics|computer")
 
 LENSES = [
@@ -71,7 +70,7 @@ class Gemini:
     def __init__(self, key: str, seconds_between_calls: float = 6.5, transport=None):
         # The key goes in a header, never in a URL, so it cannot end up in logs.
         self._http = httpx.AsyncClient(
-            timeout=180, headers={"x-goog-api-key": key}, transport=transport
+            timeout=120, headers={"x-goog-api-key": key}, transport=transport
         )
         self._gap = seconds_between_calls
         self._last = 0.0
@@ -131,6 +130,7 @@ class Gemini:
                     r = await self._http.post(f"{API}/models/{model}:generateContent", json=body)
                 except httpx.TransportError as e:
                     problems.append(f"{model}: {type(e).__name__}")
+                    logger.warning("No answer: %s", problems[-1])
                     await asyncio.sleep(self._gap * (attempt + 1))
                     continue
                 if r.status_code == 200:
@@ -141,6 +141,7 @@ class Gemini:
                     problems.append(f"{model}: empty answer")
                     continue
                 problems.append(f"{model}: HTTP {r.status_code}")
+                logger.warning("No answer: %s", problems[-1])
                 if r.status_code in (429, 400, 403, 404):
                     # Quota used up or not offered to this key: try the next model.
                     self._blocked[model] = time.monotonic() + 600
@@ -156,6 +157,16 @@ class Gemini:
             if text.strip():
                 return text
         return ""
+
+
+def tidy_hit(hit: dict, limit: int = 600) -> str:
+    """One search result as a single short line, without images, link targets or headings."""
+    text = hit.get("description") or hit.get("snippet") or ""
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", text)
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"\s+", " ", re.sub(r"[#*|`]|-{3,}", " ", text)).strip()
+    title = re.sub(r"\s+", " ", hit.get("title") or "Untitled").strip("# ")
+    return f"- {title} ({hit.get('url', '')}): {text[:limit]}"
 
 
 # --------------------------- reading the final answer ---------------------------
@@ -240,9 +251,9 @@ class AskTwiceBot(SpringTemplateBot2027):
         async with self._concurrency_limiter:
             sections = []
             for title, queries in (await self._queries(question)).items():
-                found = [f"### Search: {q}\n{hits}" for q in queries if (hits := await self._search(q))]
+                found = [f"Search: {q}\n{hits}" for q in queries if (hits := await self._search(q))]
                 if found:
-                    sections.append(f"## {title}\n" + "\n\n".join(found))
+                    sections.append(f"**{title}**\n\n" + "\n\n".join(found))
         logger.info("Research sections found: %s of 2", len(sections))
         if not sections:
             return "No web research was available. Rely on base rates and be less certain than usual."
@@ -273,8 +284,8 @@ class AskTwiceBot(SpringTemplateBot2027):
         for attempt in range(2):
             try:
                 await asyncio.sleep(self.gemini._gap / 5)  # stay under the per-second search limit
-                hits = await self.searcher.invoke(query)
-                return "" if hits.startswith("No Keenable") else hits[:6000]
+                hits = await asyncio.to_thread(self.searcher._search, query)
+                return "\n".join(tidy_hit(h) for h in hits[:5])
             except Exception as e:  # network trouble must not stop a forecast
                 logger.warning("Search failed (%s): %s", type(e).__name__, e)
                 await asyncio.sleep(2 * attempt)

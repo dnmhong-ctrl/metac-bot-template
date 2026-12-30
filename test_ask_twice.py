@@ -10,7 +10,7 @@ def server(answers, quota_out=(), log=None, garbage_first=False):
     state = {"n": 0, "garbage": garbage_first}
     def handle(req):
         if req.url.path.endswith("/models"):
-            names = ["gemini-3.8-flash", "gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.8-flash-tts", "gemini-embedding-2"]
+            names = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash-lite", "gemini-3.8-flash-tts", "gemini-embedding-2"]
             return httpx.Response(200, json={"models": [{"name": f"models/{n}", "supportedGenerationMethods": ["generateContent"]} for n in names]})
         model = req.url.path.split("/")[-1].split(":")[0]
         body = json.loads(req.content); prompt = body["contents"][0]["parts"][0]["text"]
@@ -27,10 +27,10 @@ def server(answers, quota_out=(), log=None, garbage_first=False):
 base = dict(id_of_post=1, id_of_question=1, page_url="https://example.test/1", background_info="b", resolution_criteria="r", fine_print="f")
 class Search:
     def __init__(self, fail=False): self.asked, self.fail = [], fail
-    async def invoke(self, q):
+    def _search(self, q):
         self.asked.append(q)
         if self.fail: raise OSError("down")
-        return f"1. Result for {q}"
+        return [{"title": "# T", "url": "https://x.test", "description": f"# Head\n![a](b) [Result](c) for {q}"}]
 def go(g, q, s=None): return asyncio.run(b.build_bot(g, False, False, s or Search()).forecast_question(q))
 
 def test_binary_median_lenses_and_models():
@@ -61,7 +61,7 @@ def test_date():
     assert len(r.prediction.get_cdf()) == 201
 
 def test_falls_back_when_quota_is_used_up():
-    log = []; r = go(server([{"probability_percent": 40}], quota_out=("gemini-3.8-flash", "gemini-2.5-pro"), log=log), BinaryQuestion(question_text="Will X?", **base))
+    log = []; r = go(server([{"probability_percent": 40}], quota_out=("gemini-3.8-flash", "gemini-3.6-flash"), log=log), BinaryQuestion(question_text="Will X?", **base))
     assert r.prediction == pytest.approx(0.4)
     assert sum(x[0] == "gemini-3.8-flash" for x in log) == 1
 
@@ -82,6 +82,9 @@ def test_models_listed_once():
 @pytest.mark.parametrize("t", ["none", '{"probability_percent": 140}', '{"probability_percent": true}'])
 def test_bad_binary(t):
     with pytest.raises((ValueError, KeyError)): b.read_binary(t)
+def test_tidy_hit():
+    t = b.tidy_hit({"title": "# Hi", "url": "u", "description": "# A\n| x | [link](http://y) ![p](q)\n" + "z" * 900})
+    assert t.startswith("- Hi (u): A x link z") and "\n" not in t and len(t) < 620
 def test_clip(): assert b.read_binary('{"probability_percent": 0}') == 0.02 and b.read_binary('{"probability_percent": "99.9%"}') == 0.98
 def test_bad_percentiles():
     with pytest.raises(ValueError): b.read_percentiles(json.dumps(pct([10, 20, 20, 40, 50, 60])))
